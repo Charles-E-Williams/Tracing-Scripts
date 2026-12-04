@@ -1,11 +1,12 @@
 import argparse
+import json
 import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime
 
 from tracing.config import ARCHS, BBV_KEYS, COMPRESSION_EXTENSIONS, DEFAULT_BBV_INTERVAL, DEFAULT_BBV_KEY, DEFAULT_OUTPUT_DIR, MAX_TB_SIZE_MIB, NO_TRACE, PURECAP_ARCH, TRACE_EXTENSIONS, TRACE_FORMATS, BbvMethod, QtraceMode, disk_image_path
-from tracing.qemu import BbvOptions, LaunchOptions, QemuRunner, SimpointOptions, read_simpoint_ids
+from tracing.qemu import BbvOptions, LaunchOptions, QemuRunner, SimpointOptions, read_simpoint_ids, read_simpoint_ranges
 from tracing.workload import Workload, option_name
 
 
@@ -17,6 +18,7 @@ class RunConfig:
     bbv_method: BbvMethod | None
     compress_trace: bool
     simpoint_ids: list
+    simpoint_labels: list
     start_address: int | None
     end_address: int | None
 
@@ -50,6 +52,10 @@ def add_common_args(parser):
     simpoint_group.add_argument("--simpoint-instructions", type=int, help="instructions per SimPoint interval")
     simpoint_group.add_argument("--warmup-instructions", type=int, help="warmup instructions before each SimPoint")
     simpoint_group.add_argument("--pc-simpoints", action="store_true", help="use PC-based SimPoints")
+
+    cross_binary_group = parser.add_argument_group("cross-binary SimPoints")
+    cross_binary_group.add_argument("--cross-binary", metavar="PREFIX", help="trace the windows xbsp.py chose for this --arch: reads PREFIX.manifest.json and sets the SimPoints file, format, interval, warmup, trace format and --qtrace simpoint")
+    cross_binary_group.add_argument("--cross-binary-pass", type=int, metavar="N", help="QEMU pass to trace (PREFIX.pN.* files; default 1); see 'passes' in the manifest")
 
     qemu_group = parser.add_argument_group("QEMU options")
     qemu_group.add_argument("-o", "--output-dir", default=DEFAULT_OUTPUT_DIR, help=f"base output directory (default: {DEFAULT_OUTPUT_DIR})")
@@ -120,6 +126,51 @@ def validate_common_args(args, report_error):
         report_error(f"--tb-size must be between 1 and {MAX_TB_SIZE_MIB} MiB")
 
 
+def apply_cross_binary(args, report_error):
+    """Fill the SimPoint options for this --arch from xbsp.py's manifest."""
+    args.cross_binary_labels = None
+    args.range_simpoints = False      # range windows only come from xbsp.py (the CHERI binary)
+    if not args.cross_binary:
+        if args.cross_binary_pass is not None:
+            report_error("--cross-binary-pass requires --cross-binary")
+        return
+    for arg_name in ("simpoints_file", "simpoint_instructions", "warmup_instructions", "pc_simpoints"):
+        if getattr(args, arg_name):
+            report_error(f"--cross-binary sets {option_name(arg_name)}; don't give both")
+    if args.bbv_profiling or args.bbv_plugin:
+        report_error("--cross-binary is for the trace run; run BBV profiling without it")
+    manifest_path = f"{args.cross_binary}.manifest.json"
+    try:
+        with open(manifest_path) as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, ValueError) as read_error:
+        report_error(f"cannot read {manifest_path}: {read_error}")
+    if "files" not in manifest or "names" not in manifest:
+        report_error(f"{manifest_path} is from an older xbsp.py; rerun xbsp.py")
+    sides = {name: side for side, name in manifest["names"].items()}
+    if args.arch not in sides:
+        report_error(f"--arch {args.arch} is not one of the binaries in {manifest_path} ({', '.join(sides)})")
+    side = sides[args.arch]
+    pass_number = args.cross_binary_pass or 1
+    if str(pass_number) not in manifest["files"]:
+        report_error(f"--cross-binary-pass must be between 1 and {manifest['passes']} for {manifest_path}")
+    args.simpoints_file = os.path.join(os.path.dirname(manifest_path), manifest["files"][str(pass_number)][side])
+    if not os.path.exists(args.simpoints_file):
+        report_error(f"{args.simpoints_file} not found (written by xbsp.py next to the manifest)")
+    args.range_simpoints = args.simpoints_file.endswith(".range")
+    args.simpoint_instructions = manifest["interval"]
+    args.warmup_instructions = (manifest["warmup_a"] if side == "a" else manifest["warmup_b_suggested"]) or None
+    windows = sorted((window for window in manifest["windows"] if window["pass"] == pass_number), key=lambda window: window["index_in_pass"])
+    # both binaries' traces for a window get the same label: its interval number in the RISC-V run
+    args.cross_binary_labels = [window["label"] for window in windows]
+    if args.trace_format == NO_TRACE:
+        args.trace_format = "champsimcheri" if args.arch == PURECAP_ARCH else "champsim"
+    if not args.qtrace:
+        args.qtrace = QtraceMode.SIMPOINT.value
+    if not args.process_filter:
+        warn("--cross-binary without --process-filter: use the same filter setting as the BBV runs")
+
+
 def build_run_config(workload, args, report_error):
     if args.bbv_profiling:
         bbv_method = BbvMethod.INLINE
@@ -128,12 +179,18 @@ def build_run_config(workload, args, report_error):
     else:
         bbv_method = None
 
-    simpoint_ids = []
+    simpoint_ids, simpoint_labels = [], []
     if args.simpoints_file:
         try:
-            simpoint_ids = read_simpoint_ids(args.simpoints_file)
+            simpoint_ids = read_simpoint_ranges(args.simpoints_file) if args.range_simpoints else read_simpoint_ids(args.simpoints_file)
         except (OSError, ValueError, IndexError) as read_error:
             report_error(f"cannot read SimPoints file {args.simpoints_file}: {read_error}")
+        if args.cross_binary_labels is None:
+            simpoint_labels = [f"{simpoint_id}B" for simpoint_id in simpoint_ids]
+        elif len(args.cross_binary_labels) != len(simpoint_ids):
+            report_error(f"{args.simpoints_file} has {len(simpoint_ids)} windows but the manifest lists {len(args.cross_binary_labels)}")
+        else:
+            simpoint_labels = args.cross_binary_labels
 
     if bbv_method is BbvMethod.INLINE:
         qtrace_mode = QtraceMode.BBV
@@ -155,6 +212,7 @@ def build_run_config(workload, args, report_error):
         bbv_method=bbv_method,
         compress_trace=args.compress or bool(args.simpoints_file),
         simpoint_ids=simpoint_ids,
+        simpoint_labels=simpoint_labels,
         start_address=start_address,
         end_address=end_address,
     )
@@ -174,6 +232,7 @@ def parse_run_config(workloads, argv=None):
     add_common_args(parser)
 
     args = parser.parse_args(argv)
+    apply_cross_binary(args, parser.error)
     validate_common_args(args, parser.error)
     workload.validate(args, parser.error)
     return build_run_config(workload, args, parser.error)
@@ -185,7 +244,7 @@ def build_launch_options(config):
     if config.bbv_method:
         bbv = BbvOptions(config.bbv_method, args.bbv_interval, config.workload.trace_name(args), config.start_address, config.end_address, args.bbv_key or DEFAULT_BBV_KEY)
     if args.simpoints_file:
-        simpoints = SimpointOptions(args.simpoints_file, args.simpoint_instructions, config.start_address, args.pc_simpoints, args.warmup_instructions)
+        simpoints = SimpointOptions(args.simpoints_file, args.simpoint_instructions, config.start_address, args.pc_simpoints, args.warmup_instructions, args.range_simpoints)
     return LaunchOptions(
         disk_image=disk_image_path(args.arch, config.workload.disk_image_suffix(args)),
         trace_format=args.trace_format,
@@ -225,10 +284,13 @@ def collect_info_fields(config):
             fields["BBV key"] = args.bbv_key or DEFAULT_BBV_KEY
     if args.simpoints_file:
         fields["SimPoints file"] = args.simpoints_file
-        fields["SimPoints mode"] = "PC-based" if args.pc_simpoints else "interval-based"
+        fields["SimPoints mode"] = "PC-based" if args.pc_simpoints else "range-based" if args.range_simpoints else "interval-based"
         fields["SimPoint interval"] = args.simpoint_instructions
         if args.warmup_instructions:
             fields["Warmup instructions"] = args.warmup_instructions
+    if args.cross_binary:
+        fields["Cross-binary manifest"] = f"{args.cross_binary}.manifest.json"
+        fields["Cross-binary pass"] = args.cross_binary_pass or 1
     if config.compress_trace:
         fields["Compression"] = args.compression_algorithm
     if args.xz_threads is not None:
@@ -252,7 +314,7 @@ def run_workload(runner, config):
     elif args.simpoints_file:
         runner.log(f"Simpoints ({len(config.simpoint_ids)}): {config.simpoint_ids}")
         trace_prefix = os.path.join(runner.output_dir, workload.simpoint_trace_prefix(args))
-        runner.start_simpoint_compressors(trace_prefix, trace_extension, config.simpoint_ids, args.compression_algorithm, args.xz_threads)
+        runner.start_simpoint_compressors(trace_prefix, trace_extension, config.simpoint_labels, args.compression_algorithm, args.xz_threads)
     elif trace_extension:
         monitor_logfile = os.path.join(runner.output_dir, trace_name + trace_extension)
         if config.compress_trace:

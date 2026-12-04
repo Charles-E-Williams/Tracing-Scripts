@@ -31,6 +31,7 @@ class SimpointOptions:
     start_address: int
     pc_based: bool = False
     warmup_instructions: int | None = None
+    range_based: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,20 @@ class LaunchOptions:
 def read_simpoint_ids(simpoints_path):
     with open(simpoints_path) as simpoints_file:
         return [int(line.split()[-1]) for line in simpoints_file if line.strip() and not line.lstrip().startswith("#")]
+
+
+def read_simpoint_ranges(simpoints_path):
+    """Range SimPoints file: one "START END" line per window (instructions from start_pc, END exclusive)."""
+    ranges = []
+    with open(simpoints_path) as simpoints_file:
+        for line in simpoints_file:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            start, end = (int(field) for field in line.split()[:2])
+            if end <= start or (ranges and start < ranges[-1][1]):
+                raise ValueError(f"windows must be increasing and non-overlapping: {line.strip()}")
+            ranges.append((start, end))
+    return ranges
 
 
 def compressor_command(algorithm, xz_threads=None):
@@ -127,8 +142,11 @@ class QemuRunner:
             ]
             if simpoints.pc_based:
                 simpoint_options.append("format=pc")
-            elif simpoints.warmup_instructions:
-                simpoint_options.append(f"warmup={simpoints.warmup_instructions}")
+            else:
+                if simpoints.range_based:
+                    simpoint_options.append("format=range")
+                if simpoints.warmup_instructions:
+                    simpoint_options.append(f"warmup={simpoints.warmup_instructions}")
             qemu_options.append("-simpoints " + ",".join(simpoint_options + process_filter_option))
 
         if options.icount:
@@ -220,9 +238,10 @@ class QemuRunner:
         self._start_compressor(fifo_path, trace_path + COMPRESSION_EXTENSIONS[algorithm], algorithm, xz_threads)
         return fifo_path
 
-    def start_simpoint_compressors(self, trace_prefix, trace_extension, simpoint_ids, algorithm, xz_threads=None):
-        for simpoint_index, simpoint_id in enumerate(simpoint_ids):
-            trace_path = f"{trace_prefix}-{simpoint_id}B{trace_extension}"
+    def start_simpoint_compressors(self, trace_prefix, trace_extension, simpoint_labels, algorithm, xz_threads=None):
+        """simpoint_labels: one trace-name label per simpoint, in file order (e.g. "42B")."""
+        for simpoint_index, simpoint_label in enumerate(simpoint_labels):
+            trace_path = f"{trace_prefix}-{simpoint_label}{trace_extension}"
             fifo_path = f"{trace_path}.fifo"
             self._start_compressor(fifo_path, trace_path + COMPRESSION_EXTENSIONS[algorithm], algorithm, xz_threads)
             symlink_path = os.path.join(self.output_dir, f"simpoint_{simpoint_index}.trace")
@@ -230,7 +249,7 @@ class QemuRunner:
                 os.remove(symlink_path)
             os.symlink(os.path.basename(fifo_path), symlink_path)
             self.simpoint_symlinks.append(symlink_path)
-            self.log(f"Symlink: {os.path.basename(symlink_path)} -> {os.path.basename(fifo_path)} (simpoint {simpoint_id})")
+            self.log(f"Symlink: {os.path.basename(symlink_path)} -> {os.path.basename(fifo_path)} (simpoint {simpoint_label})")
 
     def _remove_fifos_and_symlinks(self):
         fifo_paths = [fifo_path for fifo_path, _ in self.compressors]
